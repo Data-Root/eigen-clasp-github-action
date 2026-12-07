@@ -1,0 +1,95 @@
+#!/usr/bin/env sh
+# Eigenify zero-dependency pre-commit secret guard.
+# Blocks staged additions matching high-confidence provider keys, database credentials,
+# private keys, and literal bearer/basic auth headers before they enter git history.
+#
+# Install per repository:
+#   mkdir -p .githooks && cp pre-commit-secret-guard.sh .githooks/pre-commit
+#   chmod +x .githooks/pre-commit && git config core.hooksPath .githooks
+
+set -eu
+# Disable pathname globbing so Next.js dynamic routes (e.g. [id], [trpc]) never expand.
+set -f
+
+STAGED_FILES=$(git -c core.quotepath=false diff --cached --name-only --diff-filter=ACMR)
+[ -z "$STAGED_FILES" ] && exit 0
+
+BLOCKED=0
+
+# 1. Block committed .env / private key / service account files (allow .env.example/.sample/.template)
+# Use newline-safe iteration so paths containing spaces are never word-split.
+OLD_IFS=$IFS
+IFS='
+'
+for file in $STAGED_FILES; do
+  [ -z "$file" ] && continue
+  case "$file" in
+    *.env.example|*.env.sample|*.env.template|*.env.schema|*.env.defaults|*.env.local.example|*.env.local.template) ;;
+    .env|*/.env|.env.*|*/.env.*|*.pem|*.p12|*.pfx|*.jks|*.keystore|*service*account*.json|*ServiceAccount*.json)
+      echo "[eigenify-secret-guard] BLOCKED sensitive file staged for commit: $file" >&2
+      BLOCKED=1
+      ;;
+  esac
+done
+
+# 2. Scan staged added lines (never print matched secret text!)
+# Split patterns into three classes so local-dev DB exemptions NEVER weaken provider keys or private keys.
+HIGH_CONF_PATTERN='ghp_[A-Za-z0-9]{36}|github_pat_[A-Za-z0-9_]{82}|gh[ousr]_[A-Za-z0-9]{36}|AIza[0-9A-Za-z_-]{35}|sk-proj-[A-Za-z0-9_-]{40,}|sk-svcacct-[A-Za-z0-9_-]{40,}|sk-admin-[A-Za-z0-9_-]{40,}|sk-[A-Za-z0-9]{20}T3BlbkFJ[A-Za-z0-9]{20}|sk-ant-(api03|admin01)-[A-Za-z0-9_-]{70,}|xox[baprs]-[0-9]{10,13}-[0-9]{10,13}|xapp-[0-9]-[A-Z0-9]{8,}-[0-9]{10,}|hooks\.slack\.com/services/T[A-Z0-9]{8,}/B[A-Z0-9]{8,}/[A-Za-z0-9]{20,}|GOCSPX-[A-Za-z0-9_-]{24,}|ya29\.[0-9A-Za-z_-]{50,}|1//[0-9A-Za-z_-]{40,}|hf_[A-Za-z0-9]{34}|(AKIA|ASIA)[0-9A-Z]{16}|(sk|rk)_live_[0-9a-zA-Z]{24,}|re_[A-Za-z0-9_]{28,}|sbp_[a-f0-9]{40}|sb_secret_[A-Za-z0-9_-]{20,}|SG\.[A-Za-z0-9_-]{22}\.[A-Za-z0-9_-]{43}|npm_[A-Za-z0-9]{36}|lin_api_[A-Za-z0-9]{40}|pat-(na1|eu1)-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|phx_[A-Za-z0-9]{40,}|sntrys_[A-Za-z0-9_=]{60,}|vercel_blob_rw_[A-Za-z0-9_]{24,}|-----BEGIN (RSA |EC |DSA |OPENSSH |PGP |ENCRYPTED )?PRIVATE KEY-----'
+
+DB_URI_PATTERN='(postgres(ql)?|mongodb(\+srv)?)://[^[:space:]'\''"<>\\/:]+:[^[:space:]'\''"<>\\/@]{6,}@[^[:space:]'\''"<>\\/]+|rediss?://[^[:space:]'\''"<>\\/@]*:[^[:space:]'\''"<>\\/@]{6,}@[^[:space:]'\''"<>\\/]+'
+# Only exempt DB URIs whose own host is local/docker, or whose own credential/host is a template/placeholder.
+DB_URI_SAFE_PATTERN='@(localhost|127\.0\.0\.1|0\.0\.0\.0|postgres|db|redis|mongo|host\.docker\.internal)([:/?#]|$)|:(password|passwd|pass|changeme|placeholder|redacted|localdev|localdev123|secret|example|your_password)@|(\$\{|\{\{)'
+
+AUTH_HEADER_PATTERN='[Aa]uthorization['\''"]?[[:space:]]*[:=][[:space:]]*['\''"]?(Bearer[[:space:]]+(eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}|[A-Za-z0-9._~+/-]{32,})|Basic[[:space:]]+[A-Za-z0-9+/]{16,}={0,2})'
+AUTH_SAFE_PATTERN='(Bearer|Basic)[[:space:]]+[^[:space:]'\''"]*(example|placeholder|redacted|changeme|your_|dummy|fake|test|token|synthetic|\$\{|\{\{|<)'
+
+is_lockfile() {
+  case "$1" in
+    *.lock|package-lock.json|*/package-lock.json|bun.lock|*/bun.lock|pnpm-lock.yaml|*/pnpm-lock.yaml|yarn.lock|*/yarn.lock)
+      return 0
+      ;;
+  esac
+  return 1
+}
+
+added_lines_have_secret() {
+  # 2a. High-confidence provider keys and private keys (never bypassed by localhost/example/${)
+  if printf '%s\n' "$1" | grep -Eq "$HIGH_CONF_PATTERN"; then
+    return 0
+  fi
+  # 2b. Database URIs: extract each URI token so surrounding comments (e.g. "// example:") cannot bypass
+  DB_MATCHES=$(printf '%s\n' "$1" | grep -Eo "$DB_URI_PATTERN" || true)
+  if [ -n "$DB_MATCHES" ] && printf '%s\n' "$DB_MATCHES" | grep -Eiv "$DB_URI_SAFE_PATTERN" | grep -Eq '.'; then
+    return 0
+  fi
+  # 2c. Literal HTTP Bearer / Basic Authorization headers
+  AUTH_MATCHES=$(printf '%s\n' "$1" | grep -Eo "$AUTH_HEADER_PATTERN" || true)
+  if [ -n "$AUTH_MATCHES" ] && printf '%s\n' "$AUTH_MATCHES" | grep -Eiv "$AUTH_SAFE_PATTERN" | grep -Eq '.'; then
+    return 0
+  fi
+  return 1
+}
+
+DIFF_ADDED=$(git -c core.quotepath=false diff --cached -U0 --diff-filter=ACMR -- . ':!*.lock' ':!package-lock.json' ':!bun.lock' ':!pnpm-lock.yaml' ':!yarn.lock' | grep -E '^\+[^+]' || true)
+
+if [ -n "$DIFF_ADDED" ] && added_lines_have_secret "$DIFF_ADDED"; then
+  echo "[eigenify-secret-guard] BLOCKED: Staged diff contains a high-confidence credential, database URI, auth header, or private key." >&2
+  echo "[eigenify-secret-guard] Move credentials to environment variables or Secrets Manager before committing." >&2
+  echo "[eigenify-secret-guard] Matching staged files:" >&2
+  for file in $STAGED_FILES; do
+    [ -z "$file" ] && continue
+    is_lockfile "$file" && continue
+    FILE_ADDED=$(git -c core.quotepath=false diff --cached -U0 --diff-filter=ACMR -- "$file" | grep -E '^\+[^+]' || true)
+    if [ -n "$FILE_ADDED" ] && added_lines_have_secret "$FILE_ADDED"; then
+      echo "  - $file" >&2
+    fi
+  done
+  BLOCKED=1
+fi
+IFS=$OLD_IFS
+set +f
+
+if [ "$BLOCKED" -ne 0 ]; then
+  exit 1
+fi
+exit 0

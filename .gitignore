@@ -3,3 +3,13 @@ screenshots/01_Inital.png
 screenshots/
 grant.txt
 file.txt
+# Eigenify Secret Protection guard (added 2026-12-07)
+.env
+.env.*
+!.env.example
+!.env.template
+!.env.sample
+*service-account*.json
+*service_account*.json
+*.pem
+*.p12
